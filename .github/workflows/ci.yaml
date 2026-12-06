@@ -26,3 +26,5 @@ jobs:
                         printf '::error::The FAIL file is present\n'
                         exit 1
                     fi
+
+# changed by release 1.2.0
