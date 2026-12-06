@@ -1,8 +1,11 @@
 name: Fast-forward check
 
-# Greys out "Rebase and merge" on every pull request: the "Fast-forward" check run, required by
-# the rulesets of master and release/*, never succeeds. When the pull request may be
-# fast-forwarded, it carries the "Fast-forward" button that triggers fast-forward.yaml.
+# On a pull request release/* -> master: creates the "Fast-forward" check run, neutral (grey),
+# with the "Fast-forward" button that triggers fast-forward.yaml. Merging into master is
+# blocked by the "Restrict updates" rule of master-2, not by this check.
+# On any other pull request to master: a failing check run without button (it can never be merged).
+# A pull request retargeted from master to another branch: the check run is completed as skipped.
+# Pull requests to other branches (features into a release) get nothing.
 # Created with the App token: check_run does not trigger workflows for a check suite created
 # by GitHub Actions. pull_request_target runs the workflow of the default branch, and nothing
 # of the pull request is checked out.
@@ -18,9 +21,72 @@ concurrency:
 permissions: {}
 
 jobs:
-    create-check:
-        # edited: only when the base branch changed (retargeting)
+    # No environment here, so that the pull requests that get no check run create no deployment
+    decide:
         if: ${{ github.event.action != 'edited' || github.event.changes.base != null }}
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        outputs:
+            conclusion: ${{ steps.decide.outputs.conclusion }}
+            button: ${{ steps.decide.outputs.button }}
+            title: ${{ steps.decide.outputs.title }}
+            summary: ${{ steps.decide.outputs.summary }}
+        steps:
+            -
+                id: decide
+                env:
+                    REPO: ${{ github.repository }}
+                    DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+                    ACTION: ${{ github.event.action }}
+                    FROM_BASE: ${{ github.event.changes.base.ref.from }}
+                    HEAD_REF: ${{ github.event.pull_request.head.ref }}
+                    HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+                    BASE_REF: ${{ github.event.pull_request.base.ref }}
+                run: |
+                    set -euo pipefail
+
+                    conclusion=''
+                    button=no
+                    title=''
+                    summary=''
+
+                    if [ "$BASE_REF" != "$DEFAULT_BRANCH" ]
+                    then
+                        if [ "$ACTION" = edited ] && [ "$FROM_BASE" = "$DEFAULT_BRANCH" ]
+                        then
+                            conclusion=skipped
+                            title="Not a pull request to $DEFAULT_BRANCH anymore"
+                            summary="This pull request now targets \`$BASE_REF\`: merge it as usual."
+                        else
+                            printf 'Pull request to %s: nothing to do\n' "$BASE_REF"
+                        fi
+                    elif [ "$HEAD_REPO" != "$REPO" ]
+                    then
+                        conclusion=failure
+                        title='Fork pull requests cannot be fast-forwarded'
+                        summary='Push the branch to this repository and open the pull request from it.'
+                    elif [[ $HEAD_REF != release/* ]]
+                    then
+                        conclusion=failure
+                        title="Only a release/* branch can be merged into $DEFAULT_BRANCH"
+                        summary="Retarget this pull request to the open release branch, or, for a hotfix, create \`release/x.y.(z+1)\` from the latest tag and target it."
+                    else
+                        conclusion=neutral
+                        button=yes
+                        title='Merge with the Fast-forward button'
+                        summary="Click **Fast-forward** on this check run (Checks tab). It checks the approvals, the CI and that \`$DEFAULT_BRANCH\` is an ancestor of \`$HEAD_REF\`, then moves \`$DEFAULT_BRANCH\` to it: same commits, same SHAs, same signatures, and the tag is the commit tested on staging. \"Rebase and merge\" is blocked on purpose: it rewrites every commit."
+                    fi
+
+                    {
+                        printf 'conclusion=%s\n' "$conclusion"
+                        printf 'button=%s\n' "$button"
+                        printf 'title=%s\n' "$title"
+                        printf 'summary=%s\n' "$summary"
+                    } >> "$GITHUB_OUTPUT"
+
+    create-check:
+        needs: [ decide ]
+        if: ${{ needs.decide.outputs.conclusion != '' }}
         # Holds the App key: only the default branch may use it (GITHUB_REF of pull_request_target)
         environment: fast-forward
         runs-on: ubuntu-latest
@@ -38,43 +104,24 @@ jobs:
                 env:
                     GH_TOKEN: ${{ steps.app-token.outputs.token }}
                     REPO: ${{ github.repository }}
-                    DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
                     PR: ${{ github.event.pull_request.number }}
                     PR_URL: ${{ github.event.pull_request.html_url }}
                     HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-                    HEAD_REF: ${{ github.event.pull_request.head.ref }}
-                    HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-                    BASE_REF: ${{ github.event.pull_request.base.ref }}
+                    CONCLUSION: ${{ needs.decide.outputs.conclusion }}
+                    BUTTON: ${{ needs.decide.outputs.button }}
+                    TITLE: ${{ needs.decide.outputs.title }}
+                    SUMMARY: ${{ needs.decide.outputs.summary }}
                 run: |
                     set -euo pipefail
-
-                    if [ "$HEAD_REPO" != "$REPO" ]
-                    then
-                        conclusion=failure
-                        button=no
-                        title='Fork pull requests cannot be fast-forwarded'
-                        summary='Push the branch to this repository and open the pull request from it.'
-                    elif [ "$BASE_REF" = "$DEFAULT_BRANCH" ] && [[ $HEAD_REF != release/* ]]
-                    then
-                        conclusion=failure
-                        button=no
-                        title="Only a release/* branch can be merged into $DEFAULT_BRANCH"
-                        summary="Retarget this pull request to the open release branch, or, for a hotfix, create \`release/x.y.(z+1)\` from the latest tag and target it."
-                    else
-                        conclusion=action_required
-                        button=yes
-                        title='Merge with the Fast-forward button'
-                        summary="Click **Fast-forward** on this check run (Checks tab). It checks the approvals, the CI and that \`$BASE_REF\` is an ancestor of the head, then moves \`$BASE_REF\` to the head: same commits, same SHAs, same signatures. \"Rebase and merge\" is blocked on purpose: it rewrites every commit."
-                    fi
 
                     jq -n \
                         --arg sha "$HEAD_SHA" \
                         --arg pr "$PR" \
                         --arg url "$PR_URL" \
-                        --arg conclusion "$conclusion" \
-                        --arg title "$title" \
-                        --arg summary "$summary" \
-                        --arg button "$button" \
+                        --arg conclusion "$CONCLUSION" \
+                        --arg title "$TITLE" \
+                        --arg summary "$SUMMARY" \
+                        --arg button "$BUTTON" \
                         '{
                             name: "Fast-forward",
                             head_sha: $sha,
@@ -83,6 +130,6 @@ jobs:
                             status: "completed",
                             conclusion: $conclusion,
                             output: { title: $title, summary: $summary },
-                            actions: (if $button == "yes" then [ { label: "Fast-forward", description: "Push the head onto the base", identifier: "fast-forward" } ] else [] end)
+                            actions: (if $button == "yes" then [ { label: "Fast-forward", description: "Push the release onto master", identifier: "fast-forward" } ] else [] end)
                         }' \
                         | gh api -X POST "repos/$REPO/check-runs" --input - --jq '"Check run \(.id) created: \(.conclusion)"'

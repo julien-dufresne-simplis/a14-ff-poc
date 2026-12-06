@@ -1,10 +1,11 @@
 name: Fast-forward
 
-# Merges a pull request by moving its base branch to its head (fast-forward only), when someone
-# clicks the "Fast-forward" button of the "Fast-forward" check run (created by
+# Merges a pull request release/* -> master by moving master to the release head (fast-forward
+# only), when someone clicks the "Fast-forward" button of the "Fast-forward" check run (created by
 # fast-forward-check.yaml with the App token). check_run only triggers a workflow from the
-# default branch. workflow_dispatch is the fallback if the button triggers nothing.
-# The App is in the bypass list of the rulesets: this workflow redoes their checks itself.
+# default branch. workflow_dispatch runs the same job without the button.
+# The App is the only bypass actor of master-2 ("Restrict updates", pull request rules): this
+# workflow redoes the checks of the pull request rules itself.
 
 on:
     check_run:
@@ -89,18 +90,18 @@ jobs:
                                 status: "completed",
                                 conclusion: $conclusion,
                                 output: { title: $title, summary: $summary },
-                                actions: (if $button == "yes" then [ { label: "Fast-forward", description: "Push the head onto the base", identifier: "fast-forward" } ] else [] end)
+                                actions: (if $button == "yes" then [ { label: "Fast-forward", description: "Push the release onto master", identifier: "fast-forward" } ] else [] end)
                             }' \
                             | gh api -X PATCH "repos/$REPO/check-runs/$check_id" --input - --silent
                     }
 
-                    # refuse <reason> [yes|no]: yes keeps the button (action_required), no removes it (failure)
+                    # refuse <reason> [yes|no]: yes keeps the button (neutral), no removes it (failure)
                     refuse() {
                         local button=${2:-yes} conclusion=failure
 
                         if [ "$button" = yes ]
                         then
-                            conclusion=action_required
+                            conclusion=neutral
                         fi
 
                         report "$conclusion" 'Fast-forward refused' "$1" "$button"
@@ -147,9 +148,9 @@ jobs:
                         refuse 'Fork pull requests cannot be fast-forwarded.' no
                     fi
 
-                    if [ "$base_ref" = "$DEFAULT_BRANCH" ] && [[ $head_ref != release/* ]]
+                    if [ "$base_ref" != "$DEFAULT_BRANCH" ] || [[ $head_ref != release/* ]]
                     then
-                        refuse "Only a release/* branch can be merged into $DEFAULT_BRANCH." no
+                        refuse "Only a pull request release/* -> $DEFAULT_BRANCH is fast-forwarded ($head_ref -> $base_ref)." no
                     fi
 
                     if [ "$draft" = true ]
