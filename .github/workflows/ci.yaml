@@ -1,0 +1,28 @@
+name: ci
+
+# Dummy CI: fails when a file named FAIL exists, to test the CI gate of the fast-forward.
+
+on:
+    pull_request:
+        types: [ opened, synchronize, reopened, ready_for_review ]
+
+permissions:
+    contents: read
+
+jobs:
+    test:
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        steps:
+            -
+                uses: actions/checkout@v4
+            -
+                name: Fail when FAIL exists
+                run: |
+                    sleep 30
+
+                    if [ -e FAIL ]
+                    then
+                        printf '::error::The FAIL file is present\n'
+                        exit 1
+                    fi

@@ -1,0 +1,344 @@
+name: Fast-forward
+
+# Merges a pull request by moving its base branch to its head (fast-forward only), when someone
+# clicks the "Fast-forward" button of the "Fast-forward" check run (created by
+# fast-forward-check.yaml with the App token). check_run only triggers a workflow from the
+# default branch. workflow_dispatch is the fallback if the button triggers nothing.
+# The App is in the bypass list of the rulesets: this workflow redoes their checks itself.
+
+on:
+    check_run:
+        types: [ requested_action ]
+    workflow_dispatch:
+        inputs:
+            pull-request:
+                description: 'Number of the pull request to fast-forward'
+                type: number
+                required: true
+
+concurrency:
+    group: fast-forward
+    cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+    fast-forward:
+        if: >-
+            ${{ github.event_name == 'workflow_dispatch'
+            || (github.event.check_run.name == 'Fast-forward'
+            && github.event.requested_action.identifier == 'fast-forward'
+            && format('{0}', github.event.check_run.app.id) == vars.FF_APP_ID) }}
+        # Holds the App key: only the default branch may use it (GITHUB_REF of check_run)
+        environment: fast-forward
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        outputs:
+            pushed: ${{ steps.ff.outputs.pushed }}
+            revision: ${{ steps.ff.outputs.revision }}
+            sha: ${{ steps.ff.outputs.sha }}
+        steps:
+            -
+                uses: actions/create-github-app-token@v3
+                id: app-token
+                with:
+                    client-id: ${{ vars.FF_APP_CLIENT_ID }}
+                    private-key: ${{ secrets.FF_APP_PRIVATE_KEY }}
+                    permission-checks: write
+                    permission-contents: write
+                    permission-pull-requests: write
+                    permission-workflows: write
+            -
+                id: ff
+                name: Check and fast-forward
+                env:
+                    GH_TOKEN: ${{ steps.app-token.outputs.token }}
+                    REPO: ${{ github.repository }}
+                    DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+                    EVENT: ${{ github.event_name }}
+                    CHECK_ID: ${{ github.event.check_run.id }}
+                    CHECK_SHA: ${{ github.event.check_run.head_sha }}
+                    CHECK_PR: ${{ github.event.check_run.external_id }}
+                    INPUT_PR: ${{ inputs.pull-request }}
+                    CLICKER: ${{ github.event.sender.login }}
+                    FF_APP_ID: ${{ vars.FF_APP_ID }}
+                    REQUIRED_APPROVALS: ${{ vars.FF_REQUIRED_APPROVALS || '2' }}
+                    MERGERS: ${{ vars.FF_MERGERS }}
+                run: |
+                    set -euo pipefail
+
+                    check_id=''
+
+                    # Completes the check run; the button is kept when a click can succeed later without a new push
+                    report() {
+                        local conclusion=$1 title=$2 summary=$3 button=$4
+
+                        printf '### %s\n\n%s\n' "$title" "$summary" >> "$GITHUB_STEP_SUMMARY"
+
+                        if [ -z "$check_id" ]
+                        then
+                            return 0
+                        fi
+
+                        jq -n \
+                            --arg conclusion "$conclusion" \
+                            --arg title "$title" \
+                            --arg summary "$summary" \
+                            --arg button "$button" \
+                            '{
+                                status: "completed",
+                                conclusion: $conclusion,
+                                output: { title: $title, summary: $summary },
+                                actions: (if $button == "yes" then [ { label: "Fast-forward", description: "Push the head onto the base", identifier: "fast-forward" } ] else [] end)
+                            }' \
+                            | gh api -X PATCH "repos/$REPO/check-runs/$check_id" --input - --silent
+                    }
+
+                    # refuse <reason> [yes|no]: yes keeps the button (action_required), no removes it (failure)
+                    refuse() {
+                        local button=${2:-yes} conclusion=failure
+
+                        if [ "$button" = yes ]
+                        then
+                            conclusion=action_required
+                        fi
+
+                        report "$conclusion" 'Fast-forward refused' "$1" "$button"
+                        printf '::error::%s\n' "$1"
+                        exit 1
+                    }
+
+                    if [ "$EVENT" = check_run ]
+                    then
+                        pr=$CHECK_PR
+                        check_id=$CHECK_ID
+                    else
+                        pr=$INPUT_PR
+                    fi
+
+                    pull=$(gh api "repos/$REPO/pulls/$pr")
+                    state=$(jq -r .state <<< "$pull")
+                    draft=$(jq -r .draft <<< "$pull")
+                    author=$(jq -r .user.login <<< "$pull")
+                    base_ref=$(jq -r .base.ref <<< "$pull")
+                    head_ref=$(jq -r .head.ref <<< "$pull")
+                    head_sha=$(jq -r .head.sha <<< "$pull")
+                    head_repo=$(jq -r .head.repo.full_name <<< "$pull")
+
+                    if [ "$EVENT" != check_run ]
+                    then
+                        check_id=$(gh api "repos/$REPO/commits/$head_sha/check-runs?check_name=Fast-forward&app_id=$FF_APP_ID" --jq '.check_runs[0].id // empty')
+                    fi
+
+                    printf 'PR #%s %s -> %s, head %s, requested by @%s (%s)\n' "$pr" "$head_ref" "$base_ref" "$head_sha" "$CLICKER" "$EVENT"
+
+                    if [ "$EVENT" = check_run ] && [ "$CHECK_SHA" != "$head_sha" ]
+                    then
+                        refuse "The pull request head moved since this check run ($CHECK_SHA): use the button of the latest check run." no
+                    fi
+
+                    if [ "$state" != open ]
+                    then
+                        refuse "The pull request is $state." no
+                    fi
+
+                    if [ "$head_repo" != "$REPO" ]
+                    then
+                        refuse 'Fork pull requests cannot be fast-forwarded.' no
+                    fi
+
+                    if [ "$base_ref" = "$DEFAULT_BRANCH" ] && [[ $head_ref != release/* ]]
+                    then
+                        refuse "Only a release/* branch can be merged into $DEFAULT_BRANCH." no
+                    fi
+
+                    if [ "$draft" = true ]
+                    then
+                        refuse 'The pull request is a draft: mark it ready for review first.'
+                    fi
+
+                    # The clicker: write access at least, and listed in FF_MERGERS when it is set
+                    permission=$(gh api "repos/$REPO/collaborators/$CLICKER/permission" --jq .permission 2>/dev/null || printf 'none')
+
+                    case $permission in
+                        admin|maintain|write) ;;
+                        *) refuse "@$CLICKER may not merge ($permission access)." ;;
+                    esac
+
+                    if [ -n "$MERGERS" ] && [[ ",$MERGERS," != *",$CLICKER,"* ]]
+                    then
+                        refuse "@$CLICKER may not merge ($permission, not in FF_MERGERS)."
+                    fi
+
+                    # Approvals: latest opinionated review of each writer, the author excluded; no change requested; every thread resolved
+                    reviews=$(gh api graphql -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$pr" -f query='
+                        query($owner: String!, $name: String!, $number: Int!) {
+                            repository(owner: $owner, name: $name) {
+                                pullRequest(number: $number) {
+                                    reviewDecision
+                                    latestOpinionatedReviews(first: 100, writersOnly: true) { nodes { state author { login } } }
+                                    reviewThreads(first: 100) { nodes { isResolved } }
+                                }
+                            }
+                        }')
+                    decision=$(jq -r '.data.repository.pullRequest.reviewDecision // "none"' <<< "$reviews")
+                    approvals=$(jq --arg author "$author" '[.data.repository.pullRequest.latestOpinionatedReviews.nodes[] | select(.state == "APPROVED" and .author.login != $author)] | length' <<< "$reviews")
+                    changes=$(jq '[.data.repository.pullRequest.latestOpinionatedReviews.nodes[] | select(.state == "CHANGES_REQUESTED")] | length' <<< "$reviews")
+                    unresolved=$(jq '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not)] | length' <<< "$reviews")
+
+                    printf 'Reviews: %s approval(s), %s change request(s), %s unresolved thread(s), reviewDecision %s\n' "$approvals" "$changes" "$unresolved" "$decision"
+
+                    if [ "$approvals" -lt "$REQUIRED_APPROVALS" ]
+                    then
+                        refuse "$REQUIRED_APPROVALS approval(s) required, $approvals found."
+                    fi
+
+                    if [ "$changes" -gt 0 ]
+                    then
+                        refuse "$changes reviewer(s) requested changes."
+                    fi
+
+                    if [ "$unresolved" -gt 0 ]
+                    then
+                        refuse "$unresolved review thread(s) unresolved."
+                    fi
+
+                    # CI: every other check run of the head completed without failing, and no failing or pending commit status
+                    failing=$(gh api --paginate "repos/$REPO/commits/$head_sha/check-runs?per_page=100" \
+                        --jq '.check_runs[] | select(.name != "Fast-forward") | select(.status != "completed" or ((.conclusion | IN("success", "neutral", "skipped")) | not)) | "\(.name) (\(.status) \(.conclusion // ""))"')
+                    statuses=$(gh api "repos/$REPO/commits/$head_sha/status" --jq 'if .total_count == 0 then "none" else .state end')
+
+                    if [ -n "$failing" ]
+                    then
+                        refuse "CI not green: $(paste -sd ',' <<< "$failing")."
+                    fi
+
+                    if [ "$statuses" != none ] && [ "$statuses" != success ]
+                    then
+                        refuse "Commit statuses are $statuses."
+                    fi
+
+                    # Fast-forward only: the base must be an ancestor of the head
+                    base_sha=$(gh api "repos/$REPO/git/ref/heads/$base_ref" --jq .object.sha)
+                    relation=$(gh api "repos/$REPO/compare/$base_sha...$head_sha" --jq .status)
+
+                    case $relation in
+                        ahead) ;;
+                        identical) refuse "$head_ref is already $base_ref: nothing to merge." no ;;
+                        *) refuse "$base_ref has commits that $head_ref lacks ($relation): rebase $head_ref onto $base_ref, push, then use the button of the new check run." no ;;
+                    esac
+
+                    # force=false: GitHub refuses anything but a fast-forward, even if the base moved since the compare
+                    if ! output=$(gh api -X PATCH "repos/$REPO/git/refs/heads/$base_ref" -f sha="$head_sha" -F force=false 2>&1)
+                    then
+                        refuse "GitHub refused to move $base_ref to $head_sha: $output" no
+                    fi
+
+                    printf 'pushed=true\nsha=%s\n' "$head_sha" >> "$GITHUB_OUTPUT"
+
+                    if [ "$base_ref" = "$DEFAULT_BRANCH" ] && [[ $head_ref =~ ^release/([0-9]+\.[0-9]+\.[0-9]+)$ ]]
+                    then
+                        printf 'revision=%s\n' "${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+                    fi
+
+                    report success 'Fast-forwarded' "\`$base_ref\` moved from \`$base_sha\` to \`$head_sha\`, requested by @$CLICKER. Approvals: $approvals (reviewDecision $decision)." no
+
+                    # POC data: how and when GitHub marks the pull request as merged
+                    merged=false
+
+                    for attempt in $(seq 1 12)
+                    do
+                        merged=$(gh api "repos/$REPO/pulls/$pr" --jq .merged)
+
+                        if [ "$merged" = true ]
+                        then
+                            break
+                        fi
+
+                        sleep 5
+                    done
+
+                    printf 'Merged after about %s s:\n' "$(( (attempt - 1) * 5 ))"
+                    gh api "repos/$REPO/pulls/$pr" --jq '{state, merged, merged_at, merged_by: .merged_by.login, merge_commit_sha, head_sha: .head.sha}'
+                    printf 'merged=%s\nbase-ref=%s\nhead-ref=%s\n' "$merged" "$base_ref" "$head_ref" >> "$GITHUB_OUTPUT"
+            -
+                name: Retarget and delete the head branch
+                if: ${{ steps.ff.outputs.merged == 'true' }}
+                env:
+                    GH_TOKEN: ${{ steps.app-token.outputs.token }}
+                    REPO: ${{ github.repository }}
+                    DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+                    BASE_REF: ${{ steps.ff.outputs.base-ref }}
+                    HEAD_REF: ${{ steps.ff.outputs.head-ref }}
+                    HEAD_SHA: ${{ steps.ff.outputs.sha }}
+                    RETARGET_NEXT: ${{ vars.FF_RETARGET_NEXT }}
+                    DELETE_HEAD: ${{ vars.FF_DELETE_HEAD }}
+                run: |
+                    set -euo pipefail
+
+                    # A release reached master: its open pull requests go to the next release (created from the
+                    # release head if missing), before the deletion would make GitHub retarget them to master
+                    if [ "$RETARGET_NEXT" = true ] && [ "$BASE_REF" = "$DEFAULT_BRANCH" ] && [[ $HEAD_REF =~ ^release/([0-9]+)\.([0-9]+)\.[0-9]+$ ]]
+                    then
+                        next="release/${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0"
+
+                        if ! gh api "repos/$REPO/git/ref/heads/$next" --silent 2>/dev/null
+                        then
+                            gh api "repos/$REPO/git/refs" -f ref="refs/heads/$next" -f sha="$HEAD_SHA" --silent
+                            printf 'Created %s from %s\n' "$next" "$HEAD_SHA"
+                        fi
+
+                        for number in $(gh api --paginate "repos/$REPO/pulls?state=open&base=$HEAD_REF&per_page=100" --jq '.[].number')
+                        do
+                            gh api -X PATCH "repos/$REPO/pulls/$number" -f base="$next" --silent
+                            printf 'Retargeted #%s to %s\n' "$number" "$next"
+                        done
+                    fi
+
+                    if [ "$DELETE_HEAD" = true ] && gh api "repos/$REPO/git/ref/heads/$HEAD_REF" --silent 2>/dev/null
+                    then
+                        gh api -X DELETE "repos/$REPO/git/refs/heads/$HEAD_REF" --silent
+                        printf 'Deleted %s\n' "$HEAD_REF"
+                    fi
+
+    # Option B: the fast-forward tags and releases itself, with the App token (so the tag push
+    # triggers workflows, unlike GITHUB_TOKEN)
+    tag-and-release:
+        needs: [ fast-forward ]
+        if: ${{ needs.fast-forward.outputs.pushed == 'true' && needs.fast-forward.outputs.revision != '' && vars.FF_TAG_MODE == 'fast-forward' }}
+        environment: fast-forward
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        steps:
+            -
+                uses: actions/create-github-app-token@v3
+                id: app-token
+                with:
+                    client-id: ${{ vars.FF_APP_CLIENT_ID }}
+                    private-key: ${{ secrets.FF_APP_PRIVATE_KEY }}
+                    permission-contents: write
+                    permission-issues: write
+            -
+                name: Tag, release and close the milestone
+                env:
+                    GH_TOKEN: ${{ steps.app-token.outputs.token }}
+                    REPO: ${{ github.repository }}
+                    REVISION: ${{ needs.fast-forward.outputs.revision }}
+                    SHA: ${{ needs.fast-forward.outputs.sha }}
+                run: |
+                    set -euo pipefail
+
+                    # Annotated tag on the exact commit that was pushed; fails if the tag exists
+                    tag_sha=$(gh api "repos/$REPO/git/tags" -f tag="$REVISION" -f message="Release $REVISION" -f object="$SHA" -f type=commit --jq .sha)
+                    gh api "repos/$REPO/git/refs" -f ref="refs/tags/$REVISION" -f sha="$tag_sha" --silent
+                    printf 'Tag %s on %s\n' "$REVISION" "$SHA"
+
+                    gh release create "$REVISION" --repo "$REPO" --verify-tag --latest --title "$REVISION" --generate-notes
+
+                    milestone=$(gh api "repos/$REPO/milestones?state=open&per_page=100" --jq ".[] | select(.title == \"$REVISION\") | .number")
+
+                    if [ -n "$milestone" ]
+                    then
+                        gh api -X PATCH "repos/$REPO/milestones/$milestone" -f state=closed --silent
+                        printf 'Milestone %s closed\n' "$REVISION"
+                    fi

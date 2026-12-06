@@ -1,0 +1,39 @@
+name: Tag and Release
+
+on:
+    pull_request:
+        branches: [master]
+        types: [closed]
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+    cancel-in-progress: true
+
+jobs:
+    debug:
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        steps:
+            -
+                env:
+                    ACTOR: ${{ github.actor }}
+                    TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+                    MERGED: ${{ github.event.pull_request.merged }}
+                    MERGED_BY: ${{ github.event.pull_request.merged_by.login }}
+                    MERGE_COMMIT_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+                    HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+                    HEAD_REF: ${{ github.head_ref }}
+                run: |
+                    printf 'actor=%s triggering_actor=%s\n' "$ACTOR" "$TRIGGERING_ACTOR"
+                    printf 'merged=%s merged_by=%s\n' "$MERGED" "$MERGED_BY"
+                    printf 'GITHUB_REF=%s GITHUB_SHA=%s\n' "$GITHUB_REF" "$GITHUB_SHA"
+                    printf 'merge_commit_sha=%s head.sha=%s head_ref=%s\n' "$MERGE_COMMIT_SHA" "$HEAD_SHA" "$HEAD_REF"
+
+    tag-and-release:
+        if: ${{ github.event.pull_request.merged && vars.FF_TAG_MODE != 'fast-forward' }}
+        uses: ./.github/workflows/tag-release.yaml
+        permissions:
+            contents: write
+            issues: write
+        with:
+            close-milestone: true
