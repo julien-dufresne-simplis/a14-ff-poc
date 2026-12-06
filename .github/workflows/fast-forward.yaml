@@ -1,15 +1,16 @@
 name: Fast-forward
 
 # Merges a pull request release/* -> master by moving master to the release head (fast-forward
-# only), when someone clicks the "Fast-forward" button of the "Fast-forward" check run (created by
-# fast-forward-check.yaml with the App token). check_run only triggers a workflow from the
-# default branch. workflow_dispatch runs the same job without the button.
+# only), when someone ticks "Fast-forward now" in the App's comment (posted by
+# fast-forward-check.yaml): the tick edits the comment, which sends issue_comment edited.
+# issue_comment runs the workflow of the default branch. workflow_dispatch runs the same job
+# without the comment (fallback).
 # The App is the only bypass actor of master-2 ("Restrict updates", pull request rules): this
 # workflow redoes the checks of the pull request rules itself.
 
 on:
-    check_run:
-        types: [ requested_action ]
+    issue_comment:
+        types: [ edited ]
     workflow_dispatch:
         inputs:
             pull-request:
@@ -25,12 +26,16 @@ permissions: {}
 
 jobs:
     fast-forward:
+        # The box was just ticked, by a person, in a comment of a pull request that carries the marker
+        # (the author of the comment, the App, is checked in the step)
         if: >-
             ${{ github.event_name == 'workflow_dispatch'
-            || (github.event.check_run.name == 'Fast-forward'
-            && github.event.requested_action.identifier == 'fast-forward'
-            && format('{0}', github.event.check_run.app.id) == vars.FF_APP_ID) }}
-        # Holds the App key: only the default branch may use it (GITHUB_REF of check_run)
+            || (github.event.issue.pull_request
+            && github.event.sender.type != 'Bot'
+            && startsWith(github.event.comment.body, '<!-- a14-fast-forward')
+            && contains(github.event.comment.body, '- [x] Fast-forward now')
+            && contains(github.event.changes.body.from, '- [ ] Fast-forward now')) }}
+        # Holds the App key: only the default branch may use it (GITHUB_REF of issue_comment)
         environment: fast-forward
         runs-on: ubuntu-latest
         timeout-minutes: 10
@@ -57,9 +62,11 @@ jobs:
                     REPO: ${{ github.repository }}
                     DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
                     EVENT: ${{ github.event_name }}
-                    CHECK_ID: ${{ github.event.check_run.id }}
-                    CHECK_SHA: ${{ github.event.check_run.head_sha }}
-                    CHECK_PR: ${{ github.event.check_run.external_id }}
+                    APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+                    COMMENT_ID: ${{ github.event.comment.id }}
+                    COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+                    COMMENT_BODY: ${{ github.event.comment.body }}
+                    COMMENT_PR: ${{ github.event.issue.number }}
                     INPUT_PR: ${{ inputs.pull-request }}
                     CLICKER: ${{ github.event.sender.login }}
                     FF_APP_ID: ${{ vars.FF_APP_ID }}
@@ -68,34 +75,47 @@ jobs:
                 run: |
                     set -euo pipefail
 
+                    nl=$'\n'
                     check_id=''
+                    comment_id=''
+                    head_sha=''
+                    head_ref=''
+                    base_ref=''
 
-                    # Completes the check run; the button is kept when a click can succeed later without a new push
+                    # Completes the check run, and rewrites the App's comment: with the checkbox (unticked)
+                    # when a new tick can succeed without a new push, without it otherwise
                     report() {
-                        local conclusion=$1 title=$2 summary=$3 button=$4
+                        local conclusion=$1 title=$2 summary=$3 button=$4 body
 
                         printf '### %s\n\n%s\n' "$title" "$summary" >> "$GITHUB_STEP_SUMMARY"
 
-                        if [ -z "$check_id" ]
+                        if [ -n "$check_id" ]
+                        then
+                            jq -n \
+                                --arg conclusion "$conclusion" \
+                                --arg title "$title" \
+                                --arg summary "$summary" \
+                                '{ status: "completed", conclusion: $conclusion, output: { title: $title, summary: $summary } }' \
+                                | gh api -X PATCH "repos/$REPO/check-runs/$check_id" --input - --silent
+                        fi
+
+                        if [ -z "$comment_id" ]
                         then
                             return 0
                         fi
 
-                        jq -n \
-                            --arg conclusion "$conclusion" \
-                            --arg title "$title" \
-                            --arg summary "$summary" \
-                            --arg button "$button" \
-                            '{
-                                status: "completed",
-                                conclusion: $conclusion,
-                                output: { title: $title, summary: $summary },
-                                actions: (if $button == "yes" then [ { label: "Fast-forward", description: "Push the release onto master", identifier: "fast-forward" } ] else [] end)
-                            }' \
-                            | gh api -X PATCH "repos/$REPO/check-runs/$check_id" --input - --silent
+                        body="<!-- a14-fast-forward head=$head_sha -->${nl}**Fast-forward** \`$head_ref\` into \`$base_ref\`.${nl}${nl}"
+
+                        if [ "$button" = yes ]
+                        then
+                            body+="- [ ] Fast-forward now${nl}${nl}"
+                        fi
+
+                        body+="**$title** (@$CLICKER, $(date -u +'%Y-%m-%d %H:%M UTC')): $summary"
+                        gh api -X PATCH "repos/$REPO/issues/comments/$comment_id" -f body="$body" --silent
                     }
 
-                    # refuse <reason> [yes|no]: yes keeps the button (neutral), no removes it (failure)
+                    # refuse <reason> [yes|no]: yes keeps the checkbox (neutral), no removes it (failure)
                     refuse() {
                         local button=${2:-yes} conclusion=failure
 
@@ -109,12 +129,23 @@ jobs:
                         exit 1
                     }
 
-                    if [ "$EVENT" = check_run ]
+                    if [ "$EVENT" = issue_comment ]
                     then
-                        pr=$CHECK_PR
-                        check_id=$CHECK_ID
+                        # Someone may have copied the marker into a comment of their own
+                        if [ "$COMMENT_AUTHOR" != "${APP_SLUG}[bot]" ]
+                        then
+                            printf 'Comment of @%s, not of %s[bot]: ignored\n' "$COMMENT_AUTHOR" "$APP_SLUG"
+                            exit 0
+                        fi
+
+                        pr=$COMMENT_PR
+                        comment_id=$COMMENT_ID
+                        comment_sha=$(sed -n -E 's/^<!-- a14-fast-forward head=([0-9a-f]+) -->.*/\1/p' <<< "$COMMENT_BODY" | head -1)
                     else
                         pr=$INPUT_PR
+                        comment_sha=''
+                        comment_id=$(gh api --paginate "repos/$REPO/issues/$pr/comments?per_page=100" \
+                            --jq ".[] | select(.user.login == \"${APP_SLUG}[bot]\" and (.body | startswith(\"<!-- a14-fast-forward\"))) | .id" | head -1)
                     fi
 
                     pull=$(gh api "repos/$REPO/pulls/$pr")
@@ -126,16 +157,13 @@ jobs:
                     head_sha=$(jq -r .head.sha <<< "$pull")
                     head_repo=$(jq -r .head.repo.full_name <<< "$pull")
 
-                    if [ "$EVENT" != check_run ]
-                    then
-                        check_id=$(gh api "repos/$REPO/commits/$head_sha/check-runs?check_name=Fast-forward&app_id=$FF_APP_ID" --jq '.check_runs[0].id // empty')
-                    fi
+                    check_id=$(gh api "repos/$REPO/commits/$head_sha/check-runs?check_name=Fast-forward&app_id=$FF_APP_ID" --jq '.check_runs[0].id // empty')
 
                     printf 'PR #%s %s -> %s, head %s, requested by @%s (%s)\n' "$pr" "$head_ref" "$base_ref" "$head_sha" "$CLICKER" "$EVENT"
 
-                    if [ "$EVENT" = check_run ] && [ "$CHECK_SHA" != "$head_sha" ]
+                    if [ -n "$comment_sha" ] && [ "$comment_sha" != "$head_sha" ]
                     then
-                        refuse "The pull request head moved since this check run ($CHECK_SHA): use the button of the latest check run." no
+                        refuse "The pull request head moved since this comment was made for \`$comment_sha\`: tick the box again." yes
                     fi
 
                     if [ "$state" != open ]
@@ -226,7 +254,7 @@ jobs:
                     case $relation in
                         ahead) ;;
                         identical) refuse "$head_ref is already $base_ref: nothing to merge." no ;;
-                        *) refuse "$base_ref has commits that $head_ref lacks ($relation): rebase $head_ref onto $base_ref, push, then use the button of the new check run." no ;;
+                        *) refuse "$base_ref has commits that $head_ref lacks ($relation): rebase $head_ref onto $base_ref, push, then tick the box again." no ;;
                     esac
 
                     # force=false: GitHub refuses anything but a fast-forward, even if the base moved since the compare
